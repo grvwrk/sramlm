@@ -1,0 +1,306 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+
+\hypersetup{pdftitle={sramlm: fused linear cross-entropy and core ops in triton},pdfauthor={gourav sahu}}
+
+\setlist{itemsep=2pt,topsep=4pt,parsep=0pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt}{4pt}
+\titlespacing*{\subsection}{0pt}{10pt}{2pt}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\renewcommand{\arraystretch}{1.12}
+\sloppy
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries sramlm: fused linear cross-entropy\\[2pt] and core ops in triton}\\[10pt]
+{\large gourav sahu}\\[2pt]
+december 2026\\[2pt]
+code: \href{https://github.com/grvwrk/sramlm}{github.com/grvwrk/sramlm}
+\end{center}
+\vspace{4pt}
+\hrule
+\vspace{4pt}
+
+\section*{summary}
+
+sramlm is a from-scratch triton implementation of fused linear cross-entropy plus fused rmsnorm, rope and swiglu. it reimplements ideas from cut cross-entropy (arXiv:2411.09009) and liger kernel (arXiv:2410.10989). nothing here is new relative to liger. the goal was to build it, verify it, and measure it against eager pytorch, \code{torch.compile} and \code{liger-kernel}.
+
+what was found:
+\begin{itemize}
+\item \textbf{correct.} gradcheck in float64 and parity tests pass (91/91). over a 30-step training run the loss differs from eager by at most \code{0.00019}.
+\item \textbf{no logit matrix in hbm.} the fused loss never writes the \code{[N, V]} logits to memory.
+\item \textbf{slower than \code{torch.compile}} at every measured shape (\code{0.37x} to \code{0.60x}), because the backward runs 5 gemms where cublas runs 3.
+\item \textbf{slower than a tuned liger, faster than liger's default chunking.} at \code{N=4096, V=128256}: \code{299.8 ms} for sramlm, \code{134.3 ms} for liger with \code{chunk\_mem\_const=16}, \code{402.6 ms} for liger with defaults.
+\item \textbf{memory.} lowest peak vram in the end-to-end run (\code{966.7 MiB} vs \code{1080.5} for compile and \code{2370.7} for eager). on the isolated loss it only beats \code{torch.compile} at the largest N tested.
+\item \textbf{supporting ops.} rmsnorm beats \code{torch.compile} by \code{1.20x} to \code{1.60x}, swiglu ties, rope loses at \code{D=64} (\code{0.56x}) and wins at \code{D=128} (\code{1.41x}).
+\end{itemize}
+
+\section{background}
+
+a language model with a large vocabulary computes logits $z = xW^\top$, with $x$ of shape \code{[N, H]} ($N$ = batch $\times$ sequence length) and $W$ of shape \code{[V, H]}. the logit matrix is \code{[N, V]}. at \code{N=4096} and \code{V=128256} that is about 525 million entries: roughly \code{1002 MiB} in bf16 and \code{2004 MiB} in fp32.
+
+a standard implementation writes this matrix to hbm in the forward matmul, reads it back for softmax and loss, then materializes a gradient of the same size in backward. at large vocabularies it is the biggest activation in the model, and most of that traffic can be avoided. cut cross-entropy computes logits tile by tile in sram. liger kernel chunks over $N$ so only a slice of the logits exists at a time. sramlm takes the first route.
+
+\section{method}
+
+\subsection{forward}
+
+for row $i$ with target $y_i$, the loss is
+\[
+\ell_i = \log\sum_j e^{z_{ij}} - z_{i,y_i}.
+\]
+the logsumexp can be computed in one pass over vocab tiles with an online softmax: keep a running max $m$ and running sum $s$; for each tile, set
+\[
+m' = \max(m,\ \text{tile max}),\qquad s \leftarrow s\,e^{m-m'} + \sum e^{z-m'},\qquad m \leftarrow m',
+\]
+and at the end $\text{lse} = m + \log s$.
+
+each tile of $z$ is computed in sram from $x$ and a tile of $W$, used, and dropped. only per-row statistics and the target logit need to survive the forward pass. inputs can be bf16, fp16 or fp32 with fp32 accumulation, the loss is returned in fp32, and a float64 path exists for gradcheck.
+
+\subsection{backward}
+
+the gradient with respect to the logits is
+\[
+g_{ij} = \big(\text{softmax}_{ij} - [\,j = y_i\,]\big)\cdot \text{scale},
+\]
+where \code{scale} handles the reduction ($1/N$ for a mean). then $dx = GW$ and $dW = G^\top x$. $G$ is again \code{[N, V]} and must not be materialized either, so backward recomputes logit tiles from $x$ and $W$, rebuilds the softmax from the saved row statistics, and consumes each gradient tile immediately.
+
+$dx$ and $dW$ reduce over different axes: $dx_i$ sums over the vocabulary, $dW_j$ sums over rows. one kernel that produces both from a single recomputed tile needs atomics or a cross-block reduction for one of them. sramlm avoids atomics by running two passes. one kernel owns the $dx$ tiles and another owns the $dW$ tiles, and each recomputes the logits it needs.
+
+the cost is 5 gemms in total:
+\begin{itemize}
+\item forward gemm
+\item $dx$ pass: logit recompute + $dx$ gemm
+\item $dW$ pass: logit recompute + $dW$ gemm
+\end{itemize}
+the unfused path needs 3 (forward, $dx$, $dW$). the $dW$ pass also keeps a flat fp32 accumulation buffer \code{dw\_acc} of shape \code{[V, H]} (\code{501 MiB} at \code{H=1024, V=128256}) next to the bf16 $dW$ output (\code{250.5 MiB}).
+
+\subsection{supporting ops}
+
+rmsnorm, rope (q and k, with grouped-query head counts) and swiglu are implemented as fused forward and backward kernels, kept simple. all three have low arithmetic intensity, so they are memory-bound and the only room for improvement is memory traffic. \code{torch.compile} already fuses these ops, so no win was assumed.
+
+\section{verification}
+
+\begin{itemize}
+\item \textbf{gradcheck} in float64 for every kernel.
+\item \textbf{parity} against a plain pytorch reference for each op.
+\item \textbf{end to end:} a 4-layer llama-style model trained for 30 steps in eager, \code{torch.compile} and sramlm modes, comparing loss at every step.
+\item 91 pytest tests, all passing.
+\end{itemize}
+
+one detail worth recording: with a bf16 loss output, the max loss difference against eager over the 30 steps was \code{0.031}. the sramlm step-0 and final losses (\code{11.2500}, \code{9.8750}) were exactly representable bf16 values. after switching the loss output to fp32 the max difference dropped to \code{0.00019}.
+
+\section{setup}
+
+\begin{itemize}
+\item gpu: nvidia rtx 4050 laptop (20 sms, 6 gb vram)
+\item software: torch \code{2.11.0+cu130}, triton \code{3.6.0}, liger-kernel \code{0.8.7}
+\item dtype: bf16, forward + backward, timed with \code{triton.testing.do\_bench} (\code{warmup=25, rep=100})
+\item grads are cleared inside the timed function for every variant, so all paths do the same bookkeeping
+\item liger default: \code{LigerFusedLinearCrossEntropyLoss} with \code{chunk\_mem\_const=1}
+\item liger tuned: \code{LigerFusedLinearCrossEntropyFunction.apply} with a larger \code{chunk\_mem\_const} (the module does not expose it)
+\end{itemize}
+
+empirical hardware ceilings on this gpu:
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+ceiling & value \\
+\midrule
+hbm copy bandwidth & \code{174.05 GB/s} \\
+bf16 gemm compute & \code{23.56 TFLOPS} \\
+ridge point & \code{135.38 FLOP/B} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{results}
+
+\subsection{fused linear cross-entropy (bf16, fwd+bwd)}
+
+\begin{table}[h!]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+shape (\code{N, H, V}) & eager & compile & liger default & sramlm & vs compile & vs liger \\
+ & (ms) & (ms) & (ms) & (ms) & & default \\
+\midrule
+\code{1024, 1024, 32768}  & 15.459  & 9.831   & 50.897  & 26.326  & 0.37x & 1.93x \\
+\code{2048, 1024, 50257}  & 50.417  & 35.457  & 80.365  & 59.546  & 0.60x & 1.35x \\
+\code{2048, 1024, 128256} & 118.230 & 68.299  & 390.246 & 151.614 & 0.45x & 2.57x \\
+\code{4096, 1024, 128256} & 548.134 & 136.412 & 402.560 & 299.801 & 0.46x & 1.34x \\
+\bottomrule
+\end{tabular}
+\caption{fused linear cross-entropy timing. ``vs compile'' and ``vs liger default'' are the other implementation's time divided by sramlm's time.}
+\end{table}
+
+\begin{table}[h!]
+\centering\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+shape (\code{N, H, V}) & eager & compile & liger default & sramlm \\
+\midrule
+\code{1024, 1024, 32768}  & 384  & 130  & 68  & 198 \\
+\code{2048, 1024, 50257}  & 1178 & 298  & 108 & 306 \\
+\code{2048, 1024, 128256} & 3006 & 756  & 262 & 764 \\
+\code{4096, 1024, 128256} & 6012 & 1260 & 274 & 776 \\
+\bottomrule
+\end{tabular}
+\caption{peak extra memory (MiB) for the same runs. liger uses default chunking.}
+\end{table}
+
+liger's default chunking at these shapes:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+shape (\code{N, H, V}) & chunk size & chunks \\
+\midrule
+\code{1024, 1024, 32768}  & 32 & 32 \\
+\code{2048, 1024, 50257}  & 64 & 32 \\
+\code{2048, 1024, 128256} & 32 & 64 \\
+\code{4096, 1024, 128256} & 64 & 64 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+liger at \code{N=4096, H=1024, V=128256} with different chunk sizes (median of 5 runs):
+
+\begin{center}
+\small
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+\code{chunk\_mem\_const} & chunk size & chunks & time (ms) \\
+\midrule
+1 (default) & 64   & 64 & 402.398 \\
+8           & 256  & 16 & 147.150 \\
+16          & 512  & 8  & 134.299 \\
+32          & 1024 & 4  & 134.240 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+memory for the tuned liger runs was not measured.
+
+\subsection{supporting ops (bf16, fwd+bwd)}
+
+\begin{table}[h!]
+\centering\small
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+op & shape & eager & compile & sramlm & vs compile & bw \\
+ & & (ms) & (ms) & (ms) & & (GB/s) \\
+\midrule
+\code{rmsnorm} & \code{(2048, 1024)} & 0.980  & 0.160 & 0.134 & 1.20x & 156.97 \\
+\code{rmsnorm} & \code{(2048, 2048)} & 2.900  & 0.375 & 0.234 & 1.60x & 178.99$^{*}$ \\
+\code{rmsnorm} & \code{(4096, 4096)} & 13.522 & 1.313 & 0.981 & 1.34x & 171.02 \\
+\code{rope q+k} & \code{B=4,Hq=16,Hk=4,T=512,D=64}   & 1.065 & 0.118 & 0.211 & 0.56x & 99.79 \\
+\code{rope q+k} & \code{B=4,Hq=32,Hk=8,T=512,D=128}  & 6.796 & 0.742 & 0.524 & 1.41x & 160.47 \\
+\code{swiglu} & \code{(2048, 2816)} & 2.926 & 0.543 & 0.542 & 1.00x & 170.39 \\
+\code{swiglu} & \code{(2048, 5632)} & 5.908 & 1.066 & 1.060 & 1.01x & 174.15 \\
+\bottomrule
+\end{tabular}
+\caption{supporting ops. bw is sramlm's achieved bandwidth. $^{*}$above the \code{174.05 GB/s} hbm copy ceiling because the \code{8 MiB} per-tensor working set is partly served from l2 cache.}
+\end{table}
+
+\subsection{end-to-end mini-llama training}
+
+setup: bf16, \code{B=4, T=512, H=512, V=65536}, 4 layers, 30 steps.
+
+\begin{table}[h!]
+\centering\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+mode & step 0 loss & final loss & peak vram (MiB) & ms/step & tok/s \\
+\midrule
+\code{eager}   & 11.2730 & 9.8587 & 2370.7 & 84.49 & 24,240 \\
+\code{compile} & 11.2729 & 9.8584 & 1080.5 & 51.80 & 39,538 \\
+\code{sramlm}  & 11.2730 & 9.8589 & 966.7  & 74.03 & 27,664 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+max $|\text{loss}_\text{eager} - \text{loss}_\text{sramlm}|$ over 30 steps: \code{0.00019}.
+
+\section{analysis}
+
+\subsection{why \code{torch.compile} is faster}
+
+at \code{N=4096, H=1024, V=128256} one gemm is $2NHV \approx 1.076$ tflop. the three gemms of the unfused path are about \code{3.23 TFLOP}. at the measured \code{23.56 TFLOPS} ceiling that is about \code{137 ms}. \code{torch.compile} takes \code{136.4 ms}, so at this shape it is running at the gemm ceiling.
+
+sramlm executes 5 gemms, about \code{5.38 TFLOP}, in \code{299.8 ms}. that is roughly \code{17.9 TFLOPS}, or about 76\% of the ceiling. the gap to compile has two parts: $5/3$ more gemm work, and lower per-gemm throughput in the triton kernels. if sramlm ran its 5 gemms at compile's rate it would take about \code{227 ms}; the remaining distance to \code{300 ms} is the throughput gap.
+
+the \code{10.77} effective tflops quoted in the repo readme counts only the 3 useful gemms (\code{3.23 TFLOP / 0.2998 s}).
+
+\subsection{liger and chunk count}
+
+liger bounds its transient logits by chunking over $N$. with default settings the chunk count is \code{32} to \code{64} at these shapes, and each chunk re-reads the \code{[V, H]} weight (\code{250.5 MiB} in bf16 at \code{V=128256}). $64 \times 250.5$ MiB is about \code{16.8 GB}, or about \code{97 ms} of hbm traffic at \code{174 GB/s} for a single weight-sized traversal. each chunk touches weight-sized tensors several times, so a total near \code{400 ms} is the right order of magnitude. this is an estimate from the numbers above, not a profile.
+
+that explains why default liger takes \code{390 ms} at \code{N=2048} and \code{403 ms} at \code{N=4096}: the chunk count is \code{64} for both, so time barely changes with $N$.
+
+with larger chunks the weight re-reads shrink. at 8 chunks the same estimate gives about \code{12 ms} per traversal, and the run becomes compute-bound: \code{134.3 ms} is within noise of the 3-gemm floor computed above. at this shape \code{torch.compile} and tuned liger both sit at the gemm ceiling, and sramlm does not beat either on speed. the \code{1.34x} to \code{2.57x} advantage over liger only holds against liger's default chunking.
+
+\subsection{memory}
+
+sramlm's extra memory is dominated by weight-gradient buffers, not logits: the fp32 \code{dw\_acc} (\code{501 MiB}) plus the bf16 $dW$ (\code{250.5 MiB}) is a flat $\sim$\code{751 MiB} at \code{H=1024, V=128256}. \code{torch.compile} grows with $N$ because its \code{[N, V]} logit tensor grows (\code{130} to \code{1260 MiB} across the shapes). the crossover at \code{V=128256} is between \code{N=2048} (\code{764} vs \code{756 MiB}, compile ahead) and \code{N=4096} (\code{776} vs \code{1260 MiB}, sramlm ahead). default liger uses the least memory of the four (\code{68} to \code{274 MiB}).
+
+directions that were not tried: accumulating $dW$ in lower precision, or chunking over $N$ as liger does, would reduce the flat footprint.
+
+\subsection{supporting ops}
+
+arithmetic intensity is \code{0.69} to \code{0.80 FLOP/B} against a ridge point of \code{135.38 FLOP/B}, so all three are memory-bound. swiglu reaches \code{170} to \code{174 GB/s}, which is the measured hbm ceiling, so a tie with \code{torch.compile} is expected: there is nothing left to win. rmsnorm beats compile by \code{1.20x} to \code{1.60x}. rope loses \code{0.56x} at \code{D=64}, attributed to per-head launch granularity, and wins \code{1.41x} at \code{D=128}.
+
+\subsection{end to end}
+
+in the training run sramlm has the lowest peak vram (\code{2.45x} below eager, \code{113.8 MiB} below compile) and is \code{1.14x} faster than eager. \code{torch.compile} keeps the throughput lead: \code{39,538} vs \code{27,664} tok/s, so sramlm runs at about \code{0.70x} of compile. in this model the loss layer is one part of the step, so the full-step gap is smaller than the isolated-loss gap.
+
+\section{limitations}
+
+\begin{itemize}
+\item slower than \code{torch.compile} on the fused loss at every measured shape.
+\item slower than liger with a larger chunk size at \code{N=4096, V=128256}. the tuned liger numbers come from a separate script at one shape, and its memory was not measured.
+\item 5-gemm recomputation backward and a flat fp32 \code{dw\_acc} buffer; the memory win over \code{torch.compile} appears only at large $N$.
+\item all numbers come from one laptop gpu and one software stack. the fused-loss table has four shapes.
+\item the end-to-end run is a small model for 30 steps. loss parity was checked; convergence was not studied.
+\end{itemize}
+
+\section{reproducing}
+
+\begin{verbatim}
+pip install -e .
+pytest tests/
+python bench/benchmark_kernels.py
+python train/train_llama.py
+\end{verbatim}
+
+raw numbers are in \code{bench/results.json} and \code{train/train\_results.json}.
+
+\section*{references}
+
+\begin{itemize}
+\item wijmans et al., \emph{cut your losses in large-vocabulary language models}, arXiv:2411.09009
+\item hsu et al., \emph{liger kernel: efficient triton kernels for llm training}, arXiv:2410.10989
+\end{itemize}
+
+\end{document}
