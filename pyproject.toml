@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sramlm"
+version = "0.1.0"
+description = "Fused Triton kernels for LLM training (SRAM-tiled linear cross-entropy, RMSNorm, RoPE, SwiGLU)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.4",
+    "triton>=3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sramlm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
