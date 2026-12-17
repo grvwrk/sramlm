@@ -6,18 +6,15 @@ from-scratch reimplementation, inspired by [cut cross-entropy](https://arxiv.org
 
 ## status
 
-complete. all kernels, gradcheck/parity tests, benchmarks vs `torch.compile`, roofline analysis, and end-to-end mini-llama training verification are implemented and measured on an rtx 4050 laptop gpu.
+complete. all kernels, gradcheck/parity tests, benchmarks, roofline analysis, and an end-to-end training run are implemented and measured on an rtx 4050 laptop gpu.
 
-- [x] fused linear cross-entropy, forward
-- [x] fused linear cross-entropy, backward
+- [x] fused linear cross-entropy, forward + backward
 - [x] `torch.autograd.Function` wrapper
-- [x] fused rmsnorm
-- [x] fused rope
-- [x] fused swiglu
-- [x] gradcheck for every kernel (91/91 pytest tests passing)
-- [x] benchmarks vs `torch.compile`
+- [x] fused rmsnorm, rope, swiglu
+- [x] gradcheck / parity tests (91/91 pytest tests passing)
+- [x] benchmarks vs eager, `torch.compile`, `liger-kernel`
 - [x] roofline analysis
-- [x] end-to-end run in a small training loop
+- [x] end-to-end run in a small llama-style training loop
 
 ## why
 
@@ -43,7 +40,7 @@ the idea: tile over the vocab dimension in sram, keep a running max and sum (onl
 
 ## results
 
-measured on an nvidia rtx 4050 laptop gpu (20 sms, 6 gb vram, torch `2.11.0+cu130`, triton `3.6.0`, `liger-kernel 0.8.7`, `bf16` fwd+bwd via `triton.testing.do_bench`).
+measured on an nvidia rtx 4050 laptop gpu (20 sms, 6 gb vram, torch `2.11.0+cu130`, triton `3.6.0`, `liger-kernel 0.8.7`, `bf16` fwd+bwd via `triton.testing.do_bench`). full analysis lives in a separate report. raw numbers are in `bench/results.json` and `train/train_results.json`.
 
 ### hardware ceilings (empirical)
 
@@ -60,9 +57,12 @@ measured on an nvidia rtx 4050 laptop gpu (20 sms, 6 gb vram, torch `2.11.0+cu13
 | `2048, 1024, 128256` | 118.230 | 68.299 | 390.246 | 151.614 | 0.45x | 2.57x | 3006 / 756 / 262 / 764 |
 | `4096, 1024, 128256` | 548.134 | 136.412 | 402.560 | 299.801 | 0.46x | 1.34x | 6012 / 1260 / 274 / 776 |
 
-**honest takeaway:**
-- **speed:** `torch.compile` wins (`9.8–136.4 ms`) because `cublas` runs 3 gemms (`fwd`, `dx`, `dw`), while our zero-atomic recomputation backward does 5 gemms (`fwd`, `dx` recompute + `dx`, `dw` recompute + `dw`) at up to `10.77` effective TFLOPS. `sramlm` is `1.34x–2.57x` faster than `LigerFusedLinearCrossEntropyLoss` across these shapes and `1.83x` faster than eager at `N=4096, V=128256`.
-- **memory:** `sramlm` never materializes `[N, V]` logits in hbm, but its backward allocates a flat `fp32` `dw_acc` buffer (`V × H × 4B ≈ 501 MiB` at `H=1024, V=128256`) alongside the `bf16` `dw` output (`250.5 MiB`). because of that flat `~751 MiB` weight-grad footprint, `sramlm` uses **more** extra memory than `torch.compile` at the first three shapes (`198 vs 130`, `306 vs 298`, `764 vs 756` MiB) and **only wins over `torch.compile` at large `N`** (`776` vs `1260` MiB at `N=4096`), where `compile`'s `[N, V]` logit tensor grows linearly with `N`. `liger` uses the least memory (`68–274 MiB`) by chunking over `N` and accumulating `dw` directly in `bf16`.
+columns: E = eager, C = `torch.compile`, L = `liger`, T = `sramlm`. the `liger` column uses `LigerFusedLinearCrossEntropyLoss` with default chunking (`chunk_mem_const=1`).
+
+**takeaways:**
+- **speed vs compile:** `torch.compile` is fastest at every shape (`9.8–136.4 ms`). `cublas` runs 3 gemms (`fwd`, `dx`, `dw`); our zero-atomic recomputation backward does 5 (`fwd`, `dx` recompute + `dx`, `dw` recompute + `dw`), at up to `10.77` effective TFLOPS.
+- **speed vs liger:** against liger's default chunking, `sramlm` is `1.34x–2.57x` faster. default liger uses 32–64 chunks here and re-reads the `[V, H]` weight once per chunk, which is why its time is flat from `N=2048` to `N=4096` at `V=128256`. with a larger chunk size (`chunk_mem_const=16`, 8 chunks), liger runs `N=4096, V=128256` in `134.3 ms` (median of 5), which is `2.23x` faster than `sramlm` and level with `torch.compile`. so `sramlm` does not beat a tuned liger. memory for the tuned liger run was not measured.
+- **memory:** `sramlm` never materializes `[N, V]` logits in hbm, but its backward keeps a flat fp32 `dw_acc` buffer (`V × H × 4B ≈ 501 MiB` at `H=1024, V=128256`) next to the bf16 `dw` output (`250.5 MiB`). that flat `~751 MiB` footprint makes `sramlm` use **more** extra memory than `torch.compile` at the first three shapes, and it **only wins over `torch.compile` at large `N`** (`776` vs `1260` MiB at `N=4096`), where compile's `[N, V]` logit tensor grows with `N`. default `liger` uses the least memory (`68–274 MiB`).
 
 ### supporting ops (`bf16`, fwd+bwd)
 
@@ -76,9 +76,9 @@ measured on an nvidia rtx 4050 laptop gpu (20 sms, 6 gb vram, torch `2.11.0+cu13
 | `swiglu` | `(2048, 2816)` | 2.926 | 0.543 | 0.542 | 1.00x | 170.39 |
 | `swiglu` | `(2048, 5632)` | 5.908 | 1.066 | 1.060 | 1.01x | 174.15 |
 
-all three supporting ops have low arithmetic intensity (`AI = 0.69–0.80 FLOP/B` vs `135.38 FLOP/B` ridge). `rmsnorm` beats `torch.compile` by `1.20x–1.60x`; `swiglu` is a tie (`1.00x–1.01x`); `rope` loses at `D=64` (`0.56x`) due to per-head launch granularity and wins at `D=128` (`1.41x`).
+all three ops have low arithmetic intensity (`AI = 0.69–0.80 FLOP/B` vs `135.38 FLOP/B` ridge), so they are memory-bound. `rmsnorm` beats `torch.compile` by `1.20x–1.60x`; `swiglu` is a tie; `rope` loses at `D=64` (`0.56x`) due to per-head launch granularity and wins at `D=128` (`1.41x`).
 
-*\*`rmsnorm (2048, 2048)` reaches `178.99 GB/s` above the `174.05 GB/s` hbm copy ceiling because its `8 MiB` per-tensor working set is partially served from L2 cache rather than hbm.*
+*\*`rmsnorm (2048, 2048)` reaches `178.99 GB/s`, above the `174.05 GB/s` hbm copy ceiling, because its `8 MiB` per-tensor working set is partially served from L2 cache rather than hbm.*
 
 ### end-to-end mini-llama training (`bf16`, `B=4, T=512, H=512, V=65536, 4 layers, 30 steps`)
 
@@ -88,7 +88,14 @@ all three supporting ops have low arithmetic intensity (`AI = 0.69–0.80 FLOP/B
 | `compile` | 11.2729 | 9.8584 | 1080.5 | 51.80 | 39,538 |
 | `sramlm` | 11.2730 | 9.8589 | 966.7 | 74.03 | 27,664 |
 
-max `|loss_eager - loss_sramlm|` across all 30 steps: `0.00019` (with `fp32` loss output). `sramlm` uses the lowest peak vram (`2.45x` less than eager, `113.8 MiB` less than `torch.compile`) and runs `1.14x` faster than eager, while `torch.compile` retains the throughput lead (`39,538` vs `27,664` tok/s) via `cublas` gemms.
+max `|loss_eager - loss_sramlm|` across all 30 steps: `0.00019` (fp32 loss output). `sramlm` has the lowest peak vram (`2.45x` less than eager, `113.8 MiB` less than `torch.compile`) and is `1.14x` faster than eager, while `torch.compile` keeps the throughput lead (`39,538` vs `27,664` tok/s).
+
+## limitations
+
+- slower than `torch.compile` on fused linear cross-entropy at every measured shape
+- slower than liger with a larger chunk size at `N=4096, V=128256`
+- 5-gemm recomputation backward and a flat fp32 `dw_acc` buffer; the memory win over `torch.compile` only shows up at large `N`
+- all numbers come from one laptop gpu; nothing here is tested on other hardware
 
 ## layout
 
