@@ -22,7 +22,7 @@ def _ref_linear_ce(
     loss = F.cross_entropy(logits, targets.reshape(-1), ignore_index=ignore_index, reduction=reduction)
     if reduction == "none":
         loss = loss.reshape(targets.shape)
-    return loss.to(x.dtype)
+    return loss
 
 
 @pytest.mark.parametrize("N,H,V", [(16, 64, 128), (37, 96, 300), (128, 256, 2049)])

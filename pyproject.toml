@@ -18,6 +18,9 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+bench = [
+    "liger-kernel>=0.5",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

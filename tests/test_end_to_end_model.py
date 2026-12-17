@@ -31,7 +31,7 @@ def test_end_to_end_llama_loss_and_grad_parity():
 
     loss_e = eager(inp, tgt)
     loss_f = fused(inp, tgt)
-    torch.testing.assert_close(loss_f.float(), loss_e.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(loss_f, loss_e, atol=2e-2, rtol=2e-2)
 
     loss_e.backward()
     loss_f.backward()

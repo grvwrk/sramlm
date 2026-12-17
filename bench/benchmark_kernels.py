@@ -15,6 +15,11 @@ from sramlm.kernels.rmsnorm import fused_rmsnorm
 from sramlm.kernels.rope import fused_rope
 from sramlm.kernels.swiglu import fused_swiglu
 
+try:
+    from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
+except ImportError:
+    LigerFusedLinearCrossEntropyLoss = None
+
 
 @dataclass
 class BenchResult:
@@ -30,10 +35,15 @@ class BenchResult:
     triton_peak_mib: float
     triton_bw_gbs: float
     triton_tflops: float
+    liger_ms: float | None = None
+    liger_peak_mib: float | None = None
+    speedup_vs_liger: float | None = None
     notes: str = ""
 
 
-def _measure_peak_mib(fn) -> float | None:
+def _measure_peak_mib(fn, prep_fn=None) -> float | None:
+    if prep_fn is not None:
+        prep_fn()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
@@ -102,9 +112,12 @@ def bench_rmsnorm() -> list[BenchResult]:
 
         compiled_ref = torch.compile(eager_ref)
 
-        def run_fwd_bwd(fn):
+        def clear_grads():
             x.grad = None
             w.grad = None
+
+        def run_fwd_bwd(fn):
+            clear_grads()
             y = fn(x, w)
             y.backward(dy)
 
@@ -129,9 +142,9 @@ def bench_rmsnorm() -> list[BenchResult]:
                 triton_ms=round(triton_ms, 4),
                 speedup_vs_eager=round(eager_ms / triton_ms, 2),
                 speedup_vs_compile=round(compile_ms / triton_ms, 2),
-                eager_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(eager_ref)), 2),
-                compile_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(compiled_ref)), 2),
-                triton_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(lambda a, b: fused_rmsnorm(a, b, 1e-6))), 2),
+                eager_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(eager_ref), clear_grads), 2),
+                compile_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(compiled_ref), clear_grads), 2),
+                triton_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(lambda a, b: fused_rmsnorm(a, b, 1e-6)), clear_grads), 2),
                 triton_bw_gbs=round(bw_gbs, 2),
                 triton_tflops=round(tflops, 4),
                 notes=f"AI={flops/bytes_moved:.2f} F/B (memory-bound)",
@@ -161,9 +174,12 @@ def bench_rope() -> list[BenchResult]:
 
         compiled_ref = torch.compile(eager_ref)
 
-        def run_fwd_bwd(fn):
+        def clear_grads():
             q.grad = None
             k.grad = None
+
+        def run_fwd_bwd(fn):
+            clear_grads()
             qo, ko = fn(q, k, cos, sin)
             torch.autograd.backward([qo, ko], [dq, dk])
 
@@ -186,9 +202,9 @@ def bench_rope() -> list[BenchResult]:
                 triton_ms=round(triton_ms, 4),
                 speedup_vs_eager=round(eager_ms / triton_ms, 2),
                 speedup_vs_compile=round(compile_ms / triton_ms, 2),
-                eager_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(eager_ref)), 2),
-                compile_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(compiled_ref)), 2),
-                triton_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(fused_rope)), 2),
+                eager_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(eager_ref), clear_grads), 2),
+                compile_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(compiled_ref), clear_grads), 2),
+                triton_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(fused_rope), clear_grads), 2),
                 triton_bw_gbs=round(bw_gbs, 2),
                 triton_tflops=round(tflops, 4),
                 notes=f"AI={flops/bytes_moved:.2f} F/B (memory-bound)",
@@ -210,9 +226,12 @@ def bench_swiglu() -> list[BenchResult]:
 
         compiled_ref = torch.compile(eager_ref)
 
-        def run_fwd_bwd(fn):
+        def clear_grads():
             g.grad = None
             u.grad = None
+
+        def run_fwd_bwd(fn):
+            clear_grads()
             y = fn(g, u)
             y.backward(dy)
 
@@ -236,9 +255,9 @@ def bench_swiglu() -> list[BenchResult]:
                 triton_ms=round(triton_ms, 4),
                 speedup_vs_eager=round(eager_ms / triton_ms, 2),
                 speedup_vs_compile=round(compile_ms / triton_ms, 2),
-                eager_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(eager_ref)), 2),
-                compile_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(compiled_ref)), 2),
-                triton_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(fused_swiglu)), 2),
+                eager_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(eager_ref), clear_grads), 2),
+                compile_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(compiled_ref), clear_grads), 2),
+                triton_peak_mib=round(_measure_peak_mib(lambda: run_fwd_bwd(fused_swiglu), clear_grads), 2),
                 triton_bw_gbs=round(bw_gbs, 2),
                 triton_tflops=round(tflops, 4),
                 notes=f"AI={flops/bytes_moved:.2f} F/B (memory-bound)",
@@ -266,20 +285,32 @@ def bench_fused_linear_ce() -> list[BenchResult]:
             return F.cross_entropy(logits.float(), tgt)
 
         compiled_ref = torch.compile(eager_ref)
+        liger_fn = LigerFusedLinearCrossEntropyLoss() if LigerFusedLinearCrossEntropyLoss is not None else None
 
-        def run_fwd_bwd(fn):
+        def clear_grads():
             x.grad = None
             w.grad = None
+
+        def run_fwd_bwd(fn):
+            clear_grads()
             loss = fn(x, w, targets)
             loss.backward()
 
-        eager_peak = _measure_peak_mib(lambda: run_fwd_bwd(eager_ref))
+        eager_peak = _measure_peak_mib(lambda: run_fwd_bwd(eager_ref), clear_grads)
         eager_ms = _safe_bench(lambda: run_fwd_bwd(eager_ref)) if eager_peak is not None else None
 
-        compile_peak = _measure_peak_mib(lambda: run_fwd_bwd(compiled_ref))
+        compile_peak = _measure_peak_mib(lambda: run_fwd_bwd(compiled_ref), clear_grads)
         compile_ms = _safe_bench(lambda: run_fwd_bwd(compiled_ref)) if compile_peak is not None else None
 
-        triton_peak = _measure_peak_mib(lambda: run_fwd_bwd(fused_linear_cross_entropy))
+        if liger_fn is not None:
+            liger_call = lambda xin, win, tgt: liger_fn(win, xin, tgt)
+            liger_peak = _measure_peak_mib(lambda: run_fwd_bwd(liger_call), clear_grads)
+            liger_ms = _safe_bench(lambda: run_fwd_bwd(liger_call)) if liger_peak is not None else None
+        else:
+            liger_peak = None
+            liger_ms = None
+
+        triton_peak = _measure_peak_mib(lambda: run_fwd_bwd(fused_linear_cross_entropy), clear_grads)
         triton_ms = _safe_bench(lambda: run_fwd_bwd(fused_linear_cross_entropy))
 
         # Algorithmic FLOPs (fwd GEMM + bwd dX GEMM + bwd dW GEMM, plus recomputed fwd GEMM in bwd_dx + bwd_dw)
@@ -305,6 +336,9 @@ def bench_fused_linear_ce() -> list[BenchResult]:
                 triton_peak_mib=round(triton_peak, 1),
                 triton_bw_gbs=round(bw_gbs, 2),
                 triton_tflops=round(tflops, 2),
+                liger_ms=round(liger_ms, 3) if liger_ms is not None else None,
+                liger_peak_mib=round(liger_peak, 1) if liger_peak is not None else None,
+                speedup_vs_liger=round(liger_ms / triton_ms, 2) if liger_ms is not None else None,
                 notes=f"eff. TFLOPS={tflops:.2f} vs peak; std logit={[N,V]} bf16={N*V*2/1024**2:.0f}MiB",
             )
         )
@@ -329,20 +363,22 @@ def main():
     print("\n=== Benchmark Results (bf16, fwd+bwd) ===")
     header = (
         f"{'Op':22} | {'Shape':24} | {'Eager(ms)':9} | {'Compile(ms)':11} | "
-        f"{'Triton(ms)':10} | {'vs Comp':7} | {'Peak E/C/T (MiB)':19} | {'Notes'}"
+        f"{'Liger(ms)':9} | {'Triton(ms)':10} | {'vs Comp':7} | {'Peak E/C/L/T (MiB)':23} | {'Notes'}"
     )
     print(header)
     print("-" * len(header))
     for r in all_results:
         e_str = f"{r.eager_ms:.3f}" if r.eager_ms is not None else "OOM"
         c_str = f"{r.compile_ms:.3f}" if r.compile_ms is not None else "OOM"
+        l_str = f"{r.liger_ms:.3f}" if r.liger_ms is not None else "-"
         sc_str = f"{r.speedup_vs_compile:.2f}x" if r.speedup_vs_compile is not None else "N/A"
         pe = f"{r.eager_peak_mib:.0f}" if r.eager_peak_mib is not None else "OOM"
         pc = f"{r.compile_peak_mib:.0f}" if r.compile_peak_mib is not None else "OOM"
+        pl = f"{r.liger_peak_mib:.0f}" if r.liger_peak_mib is not None else "-"
         pt = f"{r.triton_peak_mib:.0f}"
         print(
             f"{r.op:22} | {r.shape:24} | {e_str:9} | {c_str:11} | "
-            f"{r.triton_ms:10.3f} | {sc_str:7} | {f'{pe}/{pc}/{pt}':19} | {r.notes}"
+            f"{l_str:9} | {r.triton_ms:10.3f} | {sc_str:7} | {f'{pe}/{pc}/{pl}/{pt}':23} | {r.notes}"
         )
 
     out_path = Path(__file__).with_name("results.json")

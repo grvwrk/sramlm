@@ -394,15 +394,15 @@ class _FusedLinearCrossEntropyFn(torch.autograd.Function):
         ctx.input_precision = input_precision
 
         if reduction == "none":
-            return losses.to(x.dtype).reshape(orig_target_shape)
+            return losses.reshape(orig_target_shape)
         if reduction == "sum":
-            return losses.sum().to(x.dtype)
+            return losses.sum()
         # mean
         denom = valid_count.to(acc_dtype).clamp(min=1.0)
         out = losses.sum() / denom
         if valid_count.item() == 0:
             out = out * 0.0
-        return out.to(x.dtype)
+        return out
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
