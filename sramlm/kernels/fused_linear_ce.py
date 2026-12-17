@@ -301,14 +301,19 @@ def _fused_linear_ce_bwd_dw_kernel(
         tl.store(dBias_ptr + offs_n, dbias_acc.to(dBias_ptr.dtype.element_ty), mask=mask_n)
 
 
-def _select_tile_config(N: int, V: int, H: int, use_fp64: bool) -> tuple[int, int, int, int]:
+def _select_tile_config(
+    N: int, V: int, H: int, use_fp64: bool, role: Literal["fwd", "dx", "dw"]
+) -> tuple[int, int, int, int, int]:
     if use_fp64:
-        return 16, 16, 16, 4
-    block_m = 64 if N >= 64 else 32
-    block_n = 64
-    block_k = 64 if H >= 64 else 32
-    num_warps = 4
-    return block_m, block_n, block_k, num_warps
+        return 16, 16, 16, 4, 2
+    block_k = 32 if H >= 32 else 16
+    if role == "dw":
+        block_m = 128 if N >= 128 else (64 if N >= 64 else 32)
+        block_n = 64
+    else:
+        block_m = 64 if N >= 64 else 32
+        block_n = 128 if V >= 128 else 64
+    return block_m, block_n, block_k, 4, 3
 
 
 class _FusedLinearCrossEntropyFn(torch.autograd.Function):
@@ -348,7 +353,7 @@ class _FusedLinearCrossEntropyFn(torch.autograd.Function):
         lse = torch.empty((N,), device=x.device, dtype=acc_dtype)
         losses = torch.empty((N,), device=x.device, dtype=acc_dtype)
 
-        block_m, block_n, block_k, num_warps = _select_tile_config(N, V, H, use_fp64)
+        block_m, block_n, block_k, num_warps, num_stages = _select_tile_config(N, V, H, use_fp64, "fwd")
         dummy_bias = x_2d
 
         if N > 0:
@@ -374,6 +379,7 @@ class _FusedLinearCrossEntropyFn(torch.autograd.Function):
                 USE_FP64=use_fp64,
                 INPUT_PRECISION=input_precision,
                 num_warps=num_warps,
+                num_stages=num_stages,
             )
 
         valid_mask = targets_1d != ignore_index
@@ -427,10 +433,11 @@ class _FusedLinearCrossEntropyFn(torch.autograd.Function):
         dbias = torch.empty((V,), device=w_c.device, dtype=bias_c.dtype) if has_bias else None
         dummy = x_2d
 
-        block_m, block_n, block_k, num_warps = _select_tile_config(N, V, H, use_fp64)
+        dx_bm, dx_bn, dx_bk, dx_nw, dx_ns = _select_tile_config(N, V, H, use_fp64, "dx")
+        dw_bm, dw_bn, dw_bk, dw_nw, dw_ns = _select_tile_config(N, V, H, use_fp64, "dw")
 
         if N > 0:
-            _fused_linear_ce_bwd_dx_kernel[(triton.cdiv(N, block_m),)](
+            _fused_linear_ce_bwd_dx_kernel[(triton.cdiv(N, dx_bm),)](
                 x_2d,
                 w_c,
                 bias_c if has_bias else dummy,
@@ -448,15 +455,16 @@ class _FusedLinearCrossEntropyFn(torch.autograd.Function):
                 V,
                 H,
                 HAS_BIAS=has_bias,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                BLOCK_K=block_k,
+                BLOCK_M=dx_bm,
+                BLOCK_N=dx_bn,
+                BLOCK_K=dx_bk,
                 USE_FP64=use_fp64,
                 INPUT_PRECISION=ctx.input_precision,
-                num_warps=num_warps,
+                num_warps=dx_nw,
+                num_stages=dx_ns,
             )
 
-            _fused_linear_ce_bwd_dw_kernel[(triton.cdiv(V, block_n),)](
+            _fused_linear_ce_bwd_dw_kernel[(triton.cdiv(V, dw_bn),)](
                 x_2d,
                 w_c,
                 bias_c if has_bias else dummy,
@@ -475,12 +483,13 @@ class _FusedLinearCrossEntropyFn(torch.autograd.Function):
                 V,
                 H,
                 HAS_BIAS=has_bias,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                BLOCK_K=block_k,
+                BLOCK_M=dw_bm,
+                BLOCK_N=dw_bn,
+                BLOCK_K=dw_bk,
                 USE_FP64=use_fp64,
                 INPUT_PRECISION=ctx.input_precision,
-                num_warps=num_warps,
+                num_warps=dw_nw,
+                num_stages=dw_ns,
             )
         else:
             dx_acc.zero_()
